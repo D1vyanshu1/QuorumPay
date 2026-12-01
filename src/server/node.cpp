@@ -29,7 +29,9 @@ Node::Node(ClusterConfig config, NodeId self, const Genesis& genesis)
       raft_(make_raft_config(), load_hard_state(), recover_log(), boot_snapshot_),
       ledger_(initial_ledger(genesis, boot_snapshot_)),
       service_(raft_, ledger_,
-               [this](uint64_t cid, const pb::Envelope& m) { reply_to_client(cid, m); }) {
+               [this](uint64_t cid, const pb::Envelope& m) { reply_to_client(cid, m); }),
+      admin_(self_, config_, raft_, faults_,
+             {[this] { return build_status(); }, [this] { take_snapshot(/*wait=*/true); }}) {
   check_genesis(genesis);
   if (boot_snapshot_) last_snapshot_index_ = boot_snapshot_->index;
   boot_snapshot_.reset();  // RaftCore and the ledger have their copies
@@ -181,6 +183,12 @@ void Node::run() {
 void Node::on_tick() {
   ++tick_count_;
   uint64_t now = now_ms();
+  // The timer fires every tick_ms. If this call comes much later, the loop was
+  // busy (or the process was not scheduled) in between.
+  if (last_tick_ms_ != 0 && now - last_tick_ms_ > kLateTickMs) {
+    log_warn("late_tick", {{"gap_ms", now - last_tick_ms_}});
+  }
+  last_tick_ms_ = now;
   peers_.tick(now);
   if (tick_count_ % config_.raft.heartbeat_ticks == 0) send_pings();
   update_reachability(now);
@@ -198,6 +206,7 @@ void Node::process_ready() {
     return;
   }
   raft::Ready rd = raft_.ready();
+  const uint64_t t_start = now_us();
 
   // 0. A snapshot from the leader (we were too far behind for log entries).
   if (rd.snapshot) install_snapshot(*rd.snapshot);
@@ -206,6 +215,7 @@ void Node::process_ready() {
   // New entries replace anything stored from their first index on.
   if (!rd.entries.empty()) wal_.write(rd.entries);
   wal_.sync();  // one fsync for this whole batch (a no-op if nothing was written)
+  const uint64_t t_persisted = now_us();
 
   for (auto& m : rd.messages) {
     NodeId to = m.to();
@@ -214,14 +224,18 @@ void Node::process_ready() {
     peers_.send(to, env);  // may drop (down, blocked); Raft copes with loss
   }
 
+  const uint64_t t_sent = now_us();
   for (const auto& e : rd.committed_entries) {
     apply(e);
     service_.on_applied(e);  // answers the client that submitted it, if any
   }
+  const uint64_t t_applied = now_us();
   if (config_.raft.snapshot_every > 0 &&
       ledger_.last_applied() >= last_snapshot_index_ + config_.raft.snapshot_every) {
     take_snapshot();
   }
+
+  const uint64_t t_snapshotted = now_us();
 
   // Reads go last: the entries above bring the ledger up to (at least)
   // each read's index.
@@ -229,6 +243,19 @@ void Node::process_ready() {
   for (uint64_t id : rd.reads_failed) service_.on_read(id, nullptr);
   // Leadership may have changed: submits this node can't finish get RETRY.
   service_.after_ready();
+
+  // A batch that blocks the event loop this long delays heartbeats and votes
+  // (the election timeout is 150 ms), so say so, with where the time went.
+  if (t_snapshotted - t_start > kSlowBatchUs) {
+    log_warn("slow_batch", {{"total_ms", (now_us() - t_start) / 1000},
+                            {"persist_ms", (t_persisted - t_start) / 1000},
+                            {"send_ms", (t_sent - t_persisted) / 1000},
+                            {"apply_ms", (t_applied - t_sent) / 1000},
+                            {"snapshot_ms", (t_snapshotted - t_applied) / 1000},
+                            {"entries", rd.entries.size()},
+                            {"committed", rd.committed_entries.size()},
+                            {"hard_state", rd.hard_state.has_value()}});
+  }
 
   if (raft_.role() != logged_role_ || raft_.term() != logged_term_ ||
       raft_.leader() != logged_leader_) {
@@ -389,59 +416,8 @@ void Node::on_client_frame(net::Connection& conn, std::string_view payload) {
   }
   if (service_.handle(conn.id(), req)) return;  // proposal/read goes out at the end of the batch
   std::string bytes;
-  handle_admin(req).SerializeToString(&bytes);
+  admin_.handle(req).SerializeToString(&bytes);
   conn.send_frame(bytes);
-}
-
-pb::Envelope Node::handle_admin(const pb::Envelope& req) {
-  pb::Envelope resp;
-  auto ok = [&resp] { resp.mutable_admin_resp()->set_ok(true); };
-  auto known_peer = [this](NodeId id) { return id != self_ && config_.find(id) != nullptr; };
-
-  switch (req.msg_case()) {
-    case pb::Envelope::kGetStatus:
-      *resp.mutable_status_resp() = build_status();
-      break;
-    case pb::Envelope::kProposeReq: {
-      auto* pr = resp.mutable_propose_resp();
-      auto r = raft_.propose(req.propose_req().data());
-      if (!r) {
-        pr->set_error("not leader");
-        pr->set_leader_hint(raft_.leader());
-        break;
-      }
-      pr->set_accepted(true);
-      pr->set_index(r->index);
-      pr->set_term(r->term);
-      break;
-    }
-    case pb::Envelope::kBlockPeer:
-      if (!known_peer(req.block_peer().peer_id())) {
-        resp.mutable_admin_resp()->set_error("unknown peer");
-        break;
-      }
-      faults_.block(req.block_peer().peer_id());
-      log_info("fault_block", {{"peer", req.block_peer().peer_id()}});
-      ok();
-      break;
-    case pb::Envelope::kUnblockPeer:
-      faults_.unblock(req.unblock_peer().peer_id());
-      log_info("fault_unblock", {{"peer", req.unblock_peer().peer_id()}});
-      ok();
-      break;
-    case pb::Envelope::kTakeSnapshot:
-      take_snapshot(/*wait=*/true);  // the reply means: it's on disk
-      ok();
-      break;
-    case pb::Envelope::kUnblockAll:
-      faults_.unblock_all();
-      log_info("fault_unblock_all");
-      ok();
-      break;
-    default:
-      resp.mutable_admin_resp()->set_error("unsupported request");
-  }
-  return resp;
 }
 
 pb::StatusResp Node::build_status() const {

@@ -1,0 +1,276 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{QuorumPay}\\[2pt]\large A Crash-Fault-Tolerant Payment Ledger Built on Raft}
+\author{Nikhil}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+QuorumPay is a payment ledger replicated over five nodes. Clients send
+Ed25519-signed transfers, the nodes agree on one order of transactions with a
+from-scratch implementation of the Raft consensus algorithm (C++17), and every
+node applies that order to the same deterministic state machine. The system
+keeps working with any three of its five nodes, never loses an acknowledged
+payment, and never applies a payment twice. We verify these properties with a
+deterministic fault-injection simulator, a Jepsen-style history checker and
+chaos tests, and we measure throughput, recovery time and failover time. On one
+laptop the cluster commits about 1000 transfers per second, restarts a node on a
+105\,000-entry log 28 times faster with snapshots, and elects a new leader and
+resumes commits in a median of 310\,ms. The benchmarks also exposed a real weakness:
+synchronous fsync on the single event-loop thread occasionally stalls a node for about a second.
+\end{abstract}
+
+\section{Introduction}
+
+A payment system has to answer three questions even when machines fail: is an
+acknowledged payment safe, can it be applied twice, and can the service keep
+running? A single server answers none of them. QuorumPay replicates the ledger
+over five nodes so that it tolerates the crash of any two.
+
+The core idea is \emph{state machine replication}. The nodes use Raft
+\cite{raft} to agree on a single ordered log of transactions. Because the ledger
+logic is deterministic (no clocks, no randomness), every node that applies the
+same log ends up with the same balances.
+
+\textbf{Contributions.} (i) Raft with leader election, pre-vote, log
+replication, linearizable ReadIndex reads, snapshots and InstallSnapshot, all
+written from scratch; (ii) a signed-transaction ledger with exactly-once
+semantics; (iii) a durable storage layer with a write-ahead log and group
+commit; (iv) a verification and benchmarking suite.
+
+\section{System Design}
+
+\subsection{Architecture}
+
+Each node is one process with a single event-loop thread (epoll), so consensus
+code needs no locks. The five nodes form a full mesh of TCP connections.
+Clients talk to any node, and followers redirect them to the leader.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/architecture.png}
+\caption{One node. \texttt{RaftCore} does no I/O: it returns a batch saying what
+to persist, send and apply, and the node carries it out.}
+\label{fig:arch}
+\end{figure}
+
+The key design choice is that \texttt{RaftCore} is a pure state machine
+(in the style of etcd/raft). Its inputs are \texttt{tick()}, \texttt{step(msg)}
+and \texttt{propose(data)}; its output is a \texttt{Ready} batch. The node runs
+the same four steps for every batch: \emph{persist} (one fsync), \emph{send},
+\emph{apply}, \emph{answer clients}. Persisting before sending is what Raft
+requires, and because Raft never touches sockets or files it can be run
+deterministically in a simulator with a virtual clock and a seeded random
+number generator.
+
+\subsection{Consensus}
+
+\textbf{Election.} Followers start an election after a randomized timeout of
+150--300\,ms; a vote is granted only to a candidate whose log is at least as up
+to date as the voter's. A new leader appends a no-op entry so it can commit
+entries from earlier terms.
+
+\textbf{Pre-vote.} Before a real election a node asks whether a majority would
+vote for it, without changing its term. A node that was cut off therefore cannot
+inflate its term and depose a healthy leader when it returns.
+
+\textbf{Replication and reads.} The leader sends batches of up to 64 entries and
+uses fast backtracking to repair divergent logs. Reads are linearizable via
+ReadIndex: the leader confirms with a majority that it is still leader and then
+answers from local state, without writing a log entry per read.
+
+\textbf{Snapshots.} Every 1000 applied entries the ledger is snapshotted and the
+log is compacted. A follower that is too far behind receives the snapshot in
+1\,MB chunks (InstallSnapshot).
+
+\subsection{Ledger and exactly-once semantics}
+
+There are two transaction types, \texttt{CREATE\_ACCOUNT} and \texttt{TRANSFER}.
+A transaction is signed with Ed25519 over a fixed, hand-written byte encoding
+(not protobuf bytes, whose serialization is not canonical) that includes a chain
+identifier. Every node validates every committed entry in log order:
+well-formedness, account existence, \textbf{signature}, \textbf{nonce equals the
+account's next nonce}, receiver existence, sufficient funds, then debit and
+credit. A nonce is consumed only after the signature is proven valid, so nobody
+can burn another account's nonces.
+
+A client that times out cannot know whether its transfer committed, so it
+resends the \emph{same signed bytes}. The leader first looks the transaction id
+up; if it already has a final result, that result is returned and nothing new is
+proposed. A transfer therefore takes effect at most once, and every reply is its
+real result.
+
+\subsection{Persistence and recovery}
+
+State is kept in a CRC-protected, segmented write-ahead log, an atomically
+written metadata file (term and vote) and checksummed snapshots (the newest two
+are kept). \emph{Group commit} makes all records produced in one event-loop
+batch share a single fsync, issued before any message leaves the node. On
+startup the WAL is read up to the first torn or damaged record, the newest valid
+snapshot is loaded, and the rest of the log is replayed; the node rejoins as a
+follower and learns the commit index from the leader.
+
+\section{Verification}
+
+\begin{itemize}
+\item \textbf{Deterministic simulator.} Five Raft cores run on a virtual clock
+with seeded message loss, duplication, delay, partitions and crashes. Raft's
+safety properties (election safety, log matching, leader completeness, state
+machine safety), read linearizability and ledger consistency are checked on
+every step.
+\item \textbf{Unit and integration tests.} 172 unit and simulation tests, and
+seven integration scripts on real five-process clusters (election, replication,
+client, persistence, snapshots, network, chaos). We also planted 33 bugs on
+purpose; each is caught by at least one test.
+\item \textbf{Checker and chaos.} A workload records every client operation
+(ok, failed, unknown). Under random node kills, leader kills and partitions, a
+Jepsen-style checker verifies that every acknowledged transfer is in the ledger
+exactly once, nothing reported as failed took effect, an independent model
+reproduces the balances, and money is conserved. The checker is itself tested
+on doctored histories.
+\end{itemize}
+
+\section{Evaluation}
+
+\textbf{Setup.} Five nodes, the load generator and the fault harness all run on
+one laptop (Intel Core i5-1035G1, 7.6\,GB RAM, one NVMe disk, ext4). Absolute
+numbers are therefore not production numbers; only comparisons between
+configurations are meaningful. Load comes from a C++ closed-loop generator (each
+client has its own account and sends one transfer at a time). Each configuration
+was run three times on a fresh cluster (10\,s measured after a 2\,s warm-up) and
+we report medians; failover was measured over 50 leader kills.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{rrrrr}
+\toprule
+Clients & Throughput (tx/s) & p50 (ms) & p95 (ms) & p99 (ms) \\
+\midrule
+1  & 178 & 5.6  & 7.4   & 8.9 \\
+4  & 348 & 10.9 & 17.2  & 21.7 \\
+16 & 979 & 11.0 & 30.9  & 143.7 \\
+64 & 950 & 27.6 & 247.6 & 817.6 \\
+\bottomrule
+\end{tabular}
+\caption{Commit latency versus load (median of three runs). Throughput saturates
+near 1000\,tx/s: each node has one thread and fsync is slow on this disk.}
+\label{tab:load}
+\end{table}
+
+\textbf{Durability and batching.} With 16 clients, fsync after every record
+gives 213\,tx/s, group commit gives 997\,tx/s (4.7$\times$) with the same
+durability guarantee, and disabling fsync (unsafe) gives 2885\,tx/s
+(Figure~\ref{fig:fsync}). Batching 64 entries per AppendEntries instead of 1
+raises throughput 7.8$\times$ (1328 vs.\ 171\,tx/s).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/b3_durability.png}
+\caption{Cost of the fsync policy (16 clients, median and min--max of three runs).}
+\label{fig:fsync}
+\end{figure}
+
+\textbf{Recovery.} A follower is killed and restarted; we measure the time until
+it has applied everything the leader has. Without snapshots this is linear in
+the log length (about 73\,$\mu$s per entry, the cost of re-applying and
+re-verifying each transfer): 7.7\,s for 105\,000 entries. With snapshots it
+takes 0.27\,s, 28 times faster (Figure~\ref{fig:recovery}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\textwidth]{figures/b4_recovery.png}
+\caption{Restart-to-caught-up time with and without snapshots.}
+\label{fig:recovery}
+\end{figure}
+
+\textbf{Failover.} Over 50 leader kills the median time from the kill to the
+first committed transfer was 310\,ms; 46 of 50 recovered in under 600\,ms and 49
+of 50 in under one second (Figure~\ref{fig:failover}). A new leader exists after
+about 200\,ms; the rest is the client library's retry backoff. One kill took
+5.5\,s (4 of 50 in an earlier run, 2.7--8.3\,s).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/b5_failover.png}
+\caption{Time after a leader kill until a new leader is elected and until the
+first transfer commits (disk-backed run).}
+\label{fig:failover}
+\end{figure}
+
+\textbf{What caused the slow failovers.} My first explanation was that the
+laptop was busy; testing showed this was wrong. A separate process that only
+slept for 10\,ms in a loop recorded no pause longer than 60\,ms during a
+multi-second failover. Instead, diagnostic log events added to the node showed
+batches whose time was spent saving the Raft term and vote (write, fsync,
+rename, fsync of the directory) for 0.7--1.1\,s, on several nodes at once. The
+node does this on its single event-loop thread, so during that time it sends no
+heartbeats and answers no votes. Candidates then collide, and every failed round
+saves a new term and stalls again. As a control I placed the nodes' data on RAM
+(\texttt{/dev/shm}), where fsync is free: the median stayed at 311\,ms and every
+measured failover (36 of 36) finished within 461\,ms. The same control raised
+single-client throughput from 178 to 2596\,tx/s, so most of the commit latency in
+Table~\ref{tab:load} is fsync on this disk. The cause is therefore fsync latency
+on one shared, nearly full SSD hitting a design that fsyncs on the event loop. It
+is a limitation of the design, not a Raft bug.
+
+\textbf{Pre-vote.} A follower was isolated for 10\,s and then healed (three runs
+per setting). Without pre-vote its term climbed to 44 and, on rejoining, it
+forced a disruptive election in 3 of 3 runs. With pre-vote its term stayed at 1
+and there were no disruptive elections (0 of 3).
+
+\section{Limitations and Future Work}
+
+\begin{itemize}
+\item There is no check-quorum or leader lease: a leader cut off from the
+majority does not step down by itself. It cannot commit or serve reads, so safety
+holds, but it remains a stale leader until it sees a higher term.
+\item fsync runs on the event-loop thread (term/vote save, WAL) and so does snapshot
+serialization (one slow batch took 337\,ms). A slow disk can therefore delay
+heartbeats and votes and cause the rare multi-second failovers described above.
+\item Membership is fixed at five nodes; there is no Byzantine tolerance and no
+TLS. The admin test hooks are unauthenticated.
+\item The ledger keeps every account's history in the replicated state, so
+snapshots grow with the number of transfers.
+\item Measurements come from one machine and one disk, and three repetitions per
+configuration is a small sample; tail latencies are inflated by fsync stalls on
+the shared disk.
+\end{itemize}
+
+Future work: move fsync and snapshot serialization off the event-loop thread
+(the fix the benchmarks point to), check-quorum and lease-based reads, persistent pipelined client
+connections, joint-consensus membership changes, moving account history out of
+the replicated state, and benchmarks on separate disks or machines.
+
+\section{Conclusion}
+
+QuorumPay shows that a small, from-scratch Raft implementation can back a
+payment ledger that survives crashes and partitions without losing or doubling a
+payment. Designing Raft as a pure state machine made it testable
+deterministically, group commit and snapshots gave large measured speed-ups
+(4.7$\times$ throughput and 28$\times$ faster recovery), and pre-vote removed the
+disruption caused by a returning isolated node. The measurements were also
+useful as a debugging tool: they led to a concrete, evidence-backed limitation
+(fsync on the event loop) that a first, plausible explanation had hidden.
+
+\begin{thebibliography}{9}
+\bibitem{raft} D.~Ongaro and J.~Ousterhout. \emph{In Search of an Understandable
+Consensus Algorithm (Extended Version)}. USENIX ATC, 2014.
+\bibitem{thesis} D.~Ongaro. \emph{Consensus: Bridging Theory and Practice}. PhD
+thesis, Stanford University, 2014 (pre-vote, ReadIndex).
+\bibitem{etcd} etcd-io. \emph{etcd/raft}: a Go implementation of the Raft
+consensus algorithm. \url{https://github.com/etcd-io/raft}
+\bibitem{jepsen} Jepsen. \emph{Distributed systems safety research}.
+\url{https://jepsen.io}
+\end{thebibliography}
+
+\end{document}

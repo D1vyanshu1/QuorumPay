@@ -19,6 +19,7 @@
 #include "net/listener.h"
 #include "net/peer_manager.h"
 #include "raft/raft_core.h"
+#include "server/admin_service.h"
 #include "server/client_service.h"
 #include "storage/meta_store.h"
 #include "storage/snapshot_store.h"
@@ -46,12 +47,16 @@ namespace ledger {
 //
 // Separately it pings every peer each heartbeat to measure reachability and
 // RTT for `status` (a network-health probe; Raft doesn't use it). Its client
-// port serves the ledger API (ClientService) and admin commands.
+// port serves the ledger API (ClientService) and the admin commands
+// (AdminService).
 class Node {
  public:
   // A peer counts as unreachable if no Pong arrived within this window
   // (10 heartbeats at the default 50ms heartbeat).
   static constexpr uint64_t kUnreachableAfterMs = 500;
+  // Diagnostics: log a batch slower than this, or a tick later than this.
+  static constexpr uint64_t kSlowBatchUs = 50 * 1000;
+  static constexpr uint64_t kLateTickMs = 100;
 
   Node(ClusterConfig config, NodeId self, const Genesis& genesis);
   ~Node();
@@ -92,7 +97,6 @@ class Node {
 
   void on_client_accept(int fd, std::string remote);
   void on_client_frame(net::Connection& conn, std::string_view payload);
-  pb::Envelope handle_admin(const pb::Envelope& req);
   pb::StatusResp build_status() const;
   void reply_to_client(uint64_t conn_id, const pb::Envelope& msg);
 
@@ -105,6 +109,7 @@ class Node {
   std::unordered_map<uint64_t, std::shared_ptr<net::Connection>> clients_;
 
   uint64_t tick_count_ = 0;
+  uint64_t last_tick_ms_ = 0;
   uint64_t ping_seq_ = 0;
   std::map<NodeId, PeerHealth> health_;
 
@@ -135,6 +140,8 @@ class Node {
   uint64_t snap_started_ms_ = 0;
   // Declared after raft_ and ledger_, which it holds references to.
   server::ClientService service_;
+  // The admin commands (status, block/unblock, snapshot, propose).
+  server::AdminService admin_;
 
   // Last role/term/leader logged, so only changes are logged.
   raft::Role logged_role_ = raft::Role::kFollower;

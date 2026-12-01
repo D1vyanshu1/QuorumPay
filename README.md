@@ -30,7 +30,7 @@ payment or applying one twice.
 - [Testing](#testing)
 - [Benchmarks](#benchmarks)
 - [Project Structure](#project-structure)
-- [Roadmap](#roadmap)
+- [What I'd Do Next](#what-id-do-next)
 - [Scope & Limitations](#scope--limitations)
 
 ---
@@ -228,7 +228,8 @@ The build produces:
 |---|---|
 | `ledger-node` | One cluster node |
 | `ledger-cli` | Wallet and client: keys, accounts, transfers, balances |
-| `ledger-admin` | Admin commands: status, block/unblock peers |
+| `ledger-admin` | Admin commands: status, block/unblock peers, snapshot |
+| `ledger-bench` | Closed-loop load generator used by `tools/bench.py` |
 
 ---
 
@@ -303,20 +304,27 @@ python3 tests/integration/test_network.py       # end-to-end on real processes (
 
 ## Benchmarks
 
-| # | Experiment | Measures |
+Measured on one laptop (i5-1035G1, NVMe), 5 nodes and the load generator sharing one machine and one disk, so
+read these as **relative** numbers. Rare multi-second pauses were traced to synchronous fsync on the event loop (see `docs/benchmarks.md`, sections 1 and 9). Every configuration ran 3 times from a fresh cluster; the table shows medians.
+
+| # | Experiment | Result |
 |---|---|---|
-| B1 | Commit latency vs. load (1–64 clients) | p50 / p95 / p99 latency, throughput |
-| B2 | Batching (`max_entries_per_append`) | Throughput, p99 |
-| B3 | fsync policy: per-entry vs. group commit vs. none | The cost of durability |
-| B4 | Recovery time: full replay vs. snapshot | Time from restart to caught up |
-| B5 | Failover (50 leader kills) | Kill → new leader → first commit (CDF) |
+| B1 | Commit latency vs. load | **p50 5.6 ms** with 1 client; **~1,000 tx/s** (median; 1,826 peak) at 16 clients with p50 11 ms; saturates beyond that (single event-loop thread per node) |
+| B2 | Batching (`max_entries_per_append`) | 64 entries per `AppendEntries` is **7.8×** the throughput of 1 (1,328 vs 171 tx/s) |
+| B3 | fsync policy | group commit is **4.7×** per-entry fsync (997 vs 213 tx/s); skipping fsync (unsafe) would be a further 2.9× |
+| B4 | Recovery time | restart a node on a 105k-entry log: **7.7 s** replaying the WAL vs **0.27 s** from a snapshot (28×) |
+| B5 | Failover (50 leader kills) | median **310 ms** kill → first commit; 46 of 50 under 600 ms, 49 of 50 under 1 s. The slow one (5.5 s) is an fsync stall on the single event-loop thread: with the data on RAM, 36 of 36 kills finished under 461 ms |
+| B6 | Pre-vote | an isolated node rejoining causes a disruptive election in **0 of 3** runs with pre-vote vs **3 of 3** without (term inflation 0 vs 44) |
+
+![B1](docs/img/b1_latency_throughput.png)
+![B5](docs/img/b5_failover.png)
 
 ```sh
-python3 tools/bench.py && python3 tools/plot.py     # results → results/, graphs → docs/img/
+python3 tools/bench.py && python3 tools/plot.py     # results → results/bench/, graphs → docs/img/
+python3 tools/bench.py --only B3 --reps 3           # one experiment
 ```
 
-Methodology and results: [`docs/benchmarks.md`](docs/benchmarks.md). All nodes run on one machine, so the
-results are meant for **relative** comparisons.
+Full methodology, all tables and graphs, and the caveats: [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ---
 
@@ -334,14 +342,29 @@ QuorumPay/
 │   ├── storage/       # MetaStore, WAL, snapshots, fsync helpers
 │   ├── net/           # epoll loop, framing, connections, peer mesh, fault filter
 │   ├── server/        # ledger-node: wires everything together
-│   └── client/        # ledger-cli and ledger-admin
+│   └── client/        # ledger-cli, ledger-admin, ledger-bench, keystore, retry/redirect library
 ├── tests/             # unit/, sim/, integration/
 ├── tools/             # cluster manager, faults, workload, checker, chaos, bench, demos
 └── docs/              # design, Raft notes, protocol formats, benchmarks
 ```
 
-Full design specification: [`project_details.md`](project_details.md).
+Documentation: [`docs/design.md`](docs/design.md) (architecture, decisions, trade-offs),
+[`docs/protocol.md`](docs/protocol.md) (wire and file formats), [`docs/raft-notes.md`](docs/raft-notes.md)
+(how this maps to the Raft paper), [`docs/benchmarks.md`](docs/benchmarks.md). Full plan:
+[`project_details.md`](project_details.md).
 
+---
+
+## What I'd Do Next
+
+1. **Move fsync and snapshot serialization off the event-loop thread**, so a slow disk cannot stall heartbeats and votes (the cause of the rare slow failovers).
+2. **Check-quorum / leader lease**: stale leaders step down by themselves; cheaper reads.
+3. **Pipelined, persistent client connections** and batched submit (the benchmark client opens a connection per request).
+4. **Membership changes** (joint consensus).
+5. **Separate the admin hooks** onto an authenticated port; keep account history outside the replicated state so snapshots stay small.
+6. **Separate disks / machines** for the nodes, to get production-shaped numbers.
+
+---
 
 
 ## Scope & Limitations

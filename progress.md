@@ -1,6 +1,6 @@
 # QuorumPay: Progress
 
-_Last updated: 2026-11-20_
+_Last updated: 2026-12-01_
 
 This file shows **what is built, what is left, and how the working parts fit together today**.
 The full design is in [`project_details.md`](project_details.md).
@@ -12,17 +12,17 @@ The full design is in [`project_details.md`](project_details.md).
 Counted against the **49 "Build" items** in the plan (§8 of `project_details.md`):
 
 ```
-Overall   [██████████████████████████░░░░]  ~86%   (≈42 of 49 build items)
+Overall   [████████████████████████████░░]  ~94%   (46 of 49 build items)
 ```
 
 ```mermaid
 pie showData
     title Plan build items
-    "Done" : 42
-    "Left" : 7
+    "Done" : 46
+    "Left" : 3
 ```
 
-> By *effort* it's about **85%**: the system is built and proven under faults (pre-vote, checker, demos, chaos). What's left is measuring it (Week 7: benchmarks, plots) and the written docs.
+> By *effort* it's about **95%**: the system is built, proven under faults, measured (B1–B6) and documented. What's left is optional polish: terminal recordings (asciinema), extra structured-log events, and the stretch goals.
 
 ### By plan week
 
@@ -31,10 +31,10 @@ pie showData
 | 1 | Foundations: crypto, transactions, state machine | `██████████` 7 / 7 | ✅ done |
 | 2 | Raft: leader election + simulator | `██████████` 6 / 6 | ✅ done |
 | 3 | Raft: replication, commit, apply, ReadIndex | `██████████` 7 / 7 | ✅ done (RETRY tracking lives in `ClientService`) |
-| 4 | Network + node + CLI | `██████████` 9 / 9 | ✅ done (admin commands still live in `node.cpp`; `admin_service` stays a stub) |
+| 4 | Network + node + CLI | `██████████` 9 / 9 | ✅ done (admin commands now live in `server/admin_service`) |
 | 5 | Persistence: WAL, snapshots, recovery | `██████████` 7 / 7 | ✅ done |
 | 6 | Pre-vote, checker, demos, chaos | `██████████` 6 / 6 | ✅ done |
-| 7 | Benchmarks + docs | `█░░░░░░░░░` 0.5 / 7 | 🟨 README only |
+| 7 | Benchmarks + docs | `██████░░░░` 4 / 7 | ✅ core done: bench + plots + 4 docs + README + resume numbers · ❌ asciinema recordings · ➖ extra log events / `status --all` polish not done · ⏭ stretch goals skipped |
 
 ---
 
@@ -52,7 +52,7 @@ flowchart BT
     S6["6. Client service + ledger-cli<br/>users send money"]:::done
     S7["7. Persistence: WAL + snapshots<br/>survive crashes"]:::done
     S8["8. Pre-vote, checker, demos, chaos<br/>prove it's correct"]:::done
-    S9["9. Benchmarks + docs<br/>how fast is it"]:::next
+    S9["9. Benchmarks + docs<br/>how fast is it"]:::done
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7 --> S8 --> S9
 
     classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
@@ -70,7 +70,7 @@ flowchart BT
 | 6. Client service + CLI | Week 4 (items 6, 8) + Week 3 item 5 (RETRY) | ✅ |
 | 7. Persistence | Week 5 | ✅ |
 | 8. Correctness under faults | Week 6 | ✅ |
-| 9. Benchmarks + docs | Week 7 | 🔜 **next** |
+| 9. Benchmarks + docs | Week 7 | ✅ (recordings and stretch goals left) |
 
 ---
 
@@ -90,16 +90,12 @@ flowchart LR
         crypto["crypto/<br/>Ed25519, SHA-256, CRC32,<br/>key files"]
         ledger["ledger/<br/>transactions, accounts,<br/>state machine, state hash"]
     end
-    subgraph stubs["Stubs only (empty files)"]
-        adm["server/admin_service<br/>(admin is in node.cpp)"]
-    end
     common --> net --> server
     common --> raft --> server
     common --> crypto --> ledger --> server
     crypto --> storage --> server
 
     style built fill:#e8f5e9,stroke:#2e7d32
-    style stubs fill:#f5f5f5,stroke:#9e9e9e,stroke-dasharray: 5 5
 ```
 
 | Module | Files | State |
@@ -107,13 +103,13 @@ flowchart LR
 | `common/` | `types.h`, `config` (+ genesis), `logger`, `clock.h`, `status.h`, `hex.h` | ✅ |
 | `net/` | `event_loop`, `framing`, `connection`, `listener`, `peer_manager`, `fault_filter` | ✅ |
 | `raft/` | `raft_core`, `raft_log`, `progress.h`, `read_index`, `ready.h` | ✅ election (with **pre-vote**) + replication + commit + ReadIndex + **snapshots** (`compact()`, chunked InstallSnapshot, restart from a snapshot) |
-| `server/` | `node`, `main`, `client_service` | ✅ runs Raft on durable storage (recovers meta + snapshot + WAL; one fsync per event-loop batch; snapshots every 1000 entries; refuses a different genesis), applies entries to the ledger; **ledger API**: SubmitTx (pre-check → propose → reply on apply, RETRY), GetAccount/GetHistory/GetTx (ReadIndex or stale) · `admin_service` is a stub (admin lives in `node.cpp`) |
-| `client/` | `client_lib`, `main` (`ledger-cli`), `admin_main` (`ledger-admin`), `keystore` | ✅ all CLI commands; leader redirect, retry with the same signed bytes, timeouts |
+| `server/` | `node`, `main`, `client_service`, `admin_service` | ✅ runs Raft on durable storage (recovers meta + snapshot + WAL; one fsync per event-loop batch; snapshots every 1000 entries; refuses a different genesis), applies entries to the ledger; **ledger API**: SubmitTx (pre-check → propose → reply on apply, RETRY), GetAccount/GetHistory/GetTx (ReadIndex or stale) · **admin commands** (status, block/unblock, snapshot, propose) in `admin_service`, which gets the status builder and snapshot trigger as callbacks |
+| `client/` | `client_lib`, `main` (`ledger-cli`), `admin_main` (`ledger-admin`), `bench_main` (`ledger-bench`), `keystore` | ✅ all CLI commands; leader redirect, retry with the same signed bytes, timeouts · `ledger-bench`: closed-loop multi-client load generator with percentile output and a per-request trace |
 | `crypto/` | `hash` (CRC32, SHA-256), `keys` (Ed25519 pairs, key files 0600), `signer` (sign/verify) | ✅ libsodium |
 | `ledger/` | `transaction`, `encoding.h`, `account_store`, `state_machine`, `state_hash` | ✅ 7-step validation, nonces, tx_index, history, SHA-256 state hash, snapshot/restore |
 | `storage/` | `file_util`, `meta_store`, `wal`, `snapshot_store` | ✅ atomic writes (tmp → fsync → rename → dir fsync); term + vote with CRC; segmented WAL with CRC, torn-tail recovery, truncation, compaction, fsync modes; checksummed snapshots, newest 2 kept |
 | `proto/` | `peer`, `client`, `envelope`, `raft`, `ledger` | ✅ |
-| `tools/` | `cluster.py`, `make_genesis.py`, `ledger_cli.py`, `faults.py`, `workload.py`, `checker.py`, `chaos.py`, `timeline.py`, `demos/` (3) | ✅ · `bench.py`, `plot.py` are stubs |
+| `tools/` | `cluster.py`, `make_genesis.py`, `ledger_cli.py`, `faults.py`, `workload.py`, `checker.py`, `chaos.py`, `timeline.py`, `demos/` (3), **`bench.py`** (B1–B6), **`plot.py`** (graphs → `docs/img/`) | ✅ |
 
 ---
 
@@ -546,7 +542,7 @@ client timeout, so transfers succeed, fail, and (rarely) end unknown. Then heal,
 | `test_snapshot.py` | 1 script | every node snapshots; **a follower behind the leader's compacted log catches up via InstallSnapshot**; all 5 SIGKILLed boot from snapshot + WAL; **a damaged newest snapshot falls back to the older one** |
 
 ```sh
-cmake --build build -j && ctest --test-dir build      # 164 unit + sim tests (also pass under ASan/UBSan)
+cmake --build build -j && ctest --test-dir build      # 172 unit + sim tests (also pass under ASan/UBSan)
 python3 tests/integration/test_network.py
 python3 tests/integration/test_election.py
 python3 tests/integration/test_replication.py
@@ -626,21 +622,73 @@ python3 tools/demos/demo_double_spend.py             # also demo_leader_failure.
 
 ---
 
-## 6. What's left
+## 6. Step 9: benchmarks + docs (done 2026-12-01)
 
 ```mermaid
-flowchart TB
-    subgraph S9["Step 9: benchmarks + docs (next)"]
-        direction LR
-        b1["bench.py:<br/>latency vs load, batching,<br/>fsync modes, recovery,<br/>failover"] --> b2["plot.py<br/>→ docs/img/"] --> b3["docs/design.md,<br/>protocol.md,<br/>raft-notes.md,<br/>benchmarks.md"]
-    end
+flowchart LR
+    ledger_bench["ledger-bench (C++)<br/>closed-loop clients,<br/>p50/p95/p99, trace"] --> bench["tools/bench.py<br/>B1–B6, fresh cluster per rep,<br/>3 reps, → results.json"] --> plot["tools/plot.py<br/>medians + min–max<br/>→ docs/img/*.png"] --> docs["docs/benchmarks.md<br/>+ README table"]
 ```
+
+**Why a C++ load generator:** driving `ledger-cli` would measure `fork+exec` per transfer, not the cluster. `ledger-bench` keeps the nonces
+locally, so one measured latency is one commit.
+
+**Results** (one laptop, one shared disk, loopback: compare configs, don't treat as production numbers; medians of 3 repetitions):
+
+| Experiment | Result |
+|---|---|
+| B1 load | 1 client: p50 5.6 ms, 178 tx/s · 16 clients: p50 11 ms, ~1,000 tx/s (peak run 1,826) · saturates past 16 clients |
+| B2 batching | `max_entries_per_append` 64 vs 1: **7.8×** throughput (1,328 vs 171 tx/s) |
+| B3 fsync | group commit **4.7×** per-entry fsync (997 vs 213 tx/s); no fsync (unsafe) another 2.9× |
+| B4 recovery | 105k-entry log: **7.7 s** WAL replay vs **0.27 s** with snapshots (28×); replay ≈ 73 µs/entry (signature verify per entry) |
+| B5 failover | 50 kills: median **310 ms** to first commit, 46/50 under 600 ms, 49/50 under 1 s; 1 slow (5.5 s). RAM-backed control: 36/36 under 461 ms |
+| B6 pre-vote | without: 3/3 disruptive elections, 44 terms of inflation · with: 0/3, 0 inflation |
+
+**Findings worth remembering (good interview material):**
+
+- **The slow failovers are a real design limitation, not "laptop stalls" (I first guessed wrong).** A separate sleep(10 ms) probe saw zero pauses during
+  multi-second failovers, so the machine was not paused. New node diagnostics (`slow_batch`, `late_tick` log events) showed batches with
+  `persist_ms` 700 to 1100 and no new entries: saving the term and vote (write, fsync, rename, fsync dir) blocks the single event-loop thread.
+  Nodes then miss heartbeats, candidates collide, each failed round saves a new term and stalls again. Control: with data on RAM (`/dev/shm`)
+  there were no slow failovers (36/36 under 461 ms). Cause: fsync latency on one shared, nearly full SSD hitting fsync-on-the-event-loop.
+  Fix (not done): move fsync and snapshot serialization off the loop. Details: `docs/benchmarks.md` sections 1 and 9.
+- Without the disk the same code does about 2,600 tx/s (1 client, p50 0.31 ms) and 2,000 tx/s (16 clients): most B1 latency is fsync.
+- First commit after a leader kill is never < ~300 ms even though a leader exists after ~200 ms: the **client's exponential backoff**
+  (20/40/80/160 ms sleeps) is the extra ~100 ms.
+- Recovery without snapshots is linear in log length because every entry is re-applied (and re-verified); with snapshots it is bounded by
+  snapshot size, which grows because history is kept in the replicated state.
+- Median, not mean, for headline numbers: one run hit a multi-second fsync stall and would have wrecked a mean.
+- Benchmark harness lesson: polling `status` on the nodes being measured loads them; B5 now reads the election time from the nodes' own logs.
+
+**Docs written:** `docs/design.md` (architecture, Ready loop, validation, exactly-once, reads, persistence, trade-offs, next steps),
+`docs/protocol.md` (framing, messages, signing bytes, file formats), `docs/raft-notes.md` (the implementation vs. the paper),
+`docs/benchmarks.md`. README: results table, graphs, structure, "What I'd do next".
+
+**Resume bullets with real numbers** (fill-in for plan §11):
+
+```
+• Built a crash-fault-tolerant payment ledger from scratch on a 5-node Raft cluster (C++17: leader election with pre-vote,
+  log replication, ReadIndex reads, WAL with group commit, snapshots + InstallSnapshot), Ed25519-signed transfers with
+  nonce-based exactly-once semantics
+• Group commit gave 4.7x throughput over per-entry fsync; batching 64 entries per AppendEntries gave 7.8x over 1;
+  recovery of a 105k-entry log takes 0.27 s from a snapshot vs 7.7 s replaying the WAL
+• Measured ~1,000 tx/s at p50 11 ms (16 clients, 5 nodes on one laptop); median 310 ms from leader kill to first commit
+  over 50 kills (traced the rare multi-second ones to fsync on the event loop with a RAM-backed control); pre-vote removed all disruptive elections when an isolated node rejoined
+• Verified safety with a deterministic fault-injection simulator (seeded drops/duplicates/partitions/crashes) and a
+  Jepsen-style checker under random kills and partitions: no lost or double-applied transfers
+```
+
+## 7. What's left
+
+- ❌ Terminal recordings (asciinema) of the leader-failure and partition demos (needs an interactive terminal).
+- ➖ Extra structured-log events and a polished `status --all` (the existing status output works).
+- ⏭ Stretch goals: dashboard, leader lease / check-quorum, REST API.
+- Move fsync (term/vote save, WAL) and snapshot serialization off the event-loop thread: the one engineering fix the benchmarks pointed to.
+- Re-run `tools/bench.py` with one disk per node for tighter p99/max numbers.
 
 **Known gaps in the current code:**
 - The repo's `config/genesis.json` has no accounts until `ledger-cli keygen faucet && tools/make_genesis.py` is run (each developer's faucet key is their own). The integration test makes its own in a temp dir.
 - Pending submits and reads are kept only in memory on the leader. If the leader crashes, its clients' connections drop and they resend; that's safe (exactly-once), it just costs a round of retries.
 - A client that times out reports `UNKNOWN` with the `tx_id`; `ledger-cli tx <id>` tells what happened. There is no automatic follow-up.
-- Admin commands still live in `node.cpp` rather than `server/admin_service` (a cleanup, not a feature).
 - `OVERFLOW` (validation step 6) can't actually happen, because genesis ensures total supply fits in uint64; it's checked anyway.
 - An old leader cut off in a minority doesn't step down by itself (harmless: it can't commit or serve reads; check-quorum
   would make it step down and fail its clients faster).

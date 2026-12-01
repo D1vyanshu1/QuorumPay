@@ -24,7 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 IMPORTANT = {"node_started", "recovered", "raft_state", "peer_reachable", "peer_unreachable",
              "fault_block", "fault_unblock", "fault_unblock_all", "snapshot_taken",
-             "snapshot_installed", "snapshot_damaged", "shutdown", "fatal"}
+             "snapshot_installed", "snapshot_damaged", "slow_batch", "late_tick", "shutdown", "fatal"}
 
 
 def load(paths):

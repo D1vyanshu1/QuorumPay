@@ -146,6 +146,12 @@ add_executable(ledger-cli
   src/client/keystore.cpp)
 target_link_libraries(ledger-cli PRIVATE ledger_client ledger_ledger ledger_warnings)
 
+add_executable(ledger-bench
+  src/client/bench_main.cpp
+  src/client/keystore.cpp)
+target_link_libraries(ledger-bench PRIVATE ledger_client ledger_ledger Threads::Threads
+  ledger_warnings)
+
 add_executable(ledger-admin src/client/admin_main.cpp)
 target_link_libraries(ledger-admin PRIVATE ledger_client ledger_warnings)
 
